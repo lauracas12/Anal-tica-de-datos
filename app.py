@@ -1,7 +1,6 @@
 """AgroColombia | Dashboard EDA de datos agrícolas sintéticos."""
 import numpy as np
 import pandas as pd
-import plotly.express as px
 import streamlit as st
 
 st.set_page_config(page_title="AgroColombia | EDA", page_icon="🌱", layout="wide")
@@ -58,9 +57,15 @@ def generar_datos(semilla=42, n=1000):
     })
 
 
-def mostrar(fig, key):
-    fig.update_layout(margin=dict(l=10, r=10, t=55, b=10), legend_title_text="")
-    st.plotly_chart(fig, use_container_width=True, key=key)
+def grafica(df, marca, titulo, encoding, altura=330, **extra):
+    """Visualización Vega-Lite integrada en Streamlit, sin importar Plotly."""
+    spec = {"mark": marca, "title": titulo, "encoding": encoding,
+            "height": altura, **extra}
+    st.vega_lite_chart(df, spec, use_container_width=True)
+
+
+def campo(nombre, tipo="quantitative", **extra):
+    return {"field": nombre, "type": tipo, "title": LABELS.get(nombre, nombre), **extra}
 
 
 def main():
@@ -103,12 +108,12 @@ def main():
         a, b = st.columns(2)
         with a:
             g = f.groupby("cultivo", as_index=False).agg(produccion_t=("produccion_t", "sum")).sort_values("produccion_t")
-            mostrar(px.bar(g, x="produccion_t", y="cultivo", orientation="h", color="cultivo", labels=LABELS, title="Producción total por cultivo", color_discrete_sequence=px.colors.qualitative.Safe), "produccion_cultivo")
+            grafica(g, {"type": "bar", "color": "#27866a"}, "Producción total por cultivo", {"x": campo("produccion_t"), "y": campo("cultivo", "nominal", sort="-x"), "tooltip": [campo("cultivo", "nominal"), campo("produccion_t", format=",.2f")]})
         with b:
             g = f.groupby("departamento", as_index=False).agg(area_ha=("area_ha", "sum")).sort_values("area_ha")
-            mostrar(px.bar(g, x="area_ha", y="departamento", orientation="h", labels=LABELS, title="Área por departamento", color_discrete_sequence=["#27866a"]), "area_depto")
+            grafica(g, {"type": "bar", "color": "#27866a"}, "Área por departamento", {"x": campo("area_ha"), "y": campo("departamento", "nominal", sort="-x"), "tooltip": [campo("departamento", "nominal"), campo("area_ha", format=",.2f")]})
         g = f.groupby(["anio", "cultivo"], as_index=False).produccion_t.sum().sort_values("anio")
-        mostrar(px.line(g, x="anio", y="produccion_t", color="cultivo", markers=True, labels=LABELS, title="Producción simulada por año y cultivo"), "serie_anual")
+        grafica(g, {"type": "line", "point": True}, "Producción simulada por año y cultivo", {"x": campo("anio", "ordinal"), "y": campo("produccion_t"), "color": campo("cultivo", "nominal"), "tooltip": [campo("anio", "ordinal"), campo("cultivo", "nominal"), campo("produccion_t", format=",.2f")]})
         st.caption("Las variaciones anuales dependen de la simulación y del número de registros por año; no representan tendencias históricas reales.")
         g = f.groupby("cultivo", as_index=False).agg(area_ha=("area_ha", "sum"), produccion_t=("produccion_t", "sum"), muestras=("id_muestra", "count"))
         g["rendimiento_t_ha"] = g.produccion_t / g.area_ha
@@ -119,24 +124,34 @@ def main():
         variable = st.selectbox("Variable numérica", NUMERICAS, format_func=LABELS.get, key="dist")
         a, b = st.columns(2)
         with a:
-            mostrar(px.histogram(f, x=variable, nbins=30, marginal="rug", labels=LABELS, title=f"Distribución de {LABELS[variable]}", color_discrete_sequence=["#27866a"]), "histograma")
+            grafica(f, {"type": "bar", "color": "#27866a", "tooltip": True}, f"Distribución de {LABELS[variable]}", {"x": campo(variable, bin={"maxbins": 30}), "y": {"aggregate": "count", "type": "quantitative", "title": "Frecuencia"}})
         with b:
-            mostrar(px.box(f, x="cultivo", y=variable, color="cultivo", points="outliers", labels=LABELS, title="Variabilidad por cultivo"), "boxplot")
+            grafica(f, {"type": "boxplot", "extent": 1.5}, "Variabilidad por cultivo", {"x": campo("cultivo", "nominal", axis={"labelAngle": -45}), "y": campo(variable), "color": campo("cultivo", "nominal", legend=None)})
         st.caption("El diagrama de caja muestra mediana, cuartiles y valores atípicos según la regla habitual de 1,5 veces el rango intercuartílico.")
 
     with relaciones:
         metodo = st.radio("Método de correlación", ["Pearson", "Spearman"], horizontal=True)
-        corr = f[NUMERICAS].corr(method=metodo.lower()).rename(index=LABELS, columns=LABELS)
+        numeros = f[NUMERICAS]
+        # Spearman equivale a Pearson sobre los rangos; no necesita SciPy.
+        corr = (numeros.rank() if metodo == "Spearman" else numeros).corr().rename(index=LABELS, columns=LABELS)
         if len(f) < 2:
             st.warning("Se requieren al menos dos registros para estimar correlaciones.")
         else:
-            mostrar(px.imshow(corr, text_auto=".2f", zmin=-1, zmax=1, color_continuous_scale="RdBu_r", aspect="auto", title=f"Matriz de correlación — {metodo}"), "correlacion")
+            matriz = corr.rename_axis("Variable X").reset_index().melt(id_vars="Variable X", var_name="Variable Y", value_name="r")
+            st.vega_lite_chart(matriz, {
+                "title": f"Matriz de correlación — {metodo}", "height": 350,
+                "encoding": {"x": {"field": "Variable X", "type": "nominal", "sort": list(corr.index), "axis": {"labelAngle": -35}, "title": None},
+                             "y": {"field": "Variable Y", "type": "nominal", "sort": list(corr.columns), "title": None}},
+                "layer": [
+                    {"mark": "rect", "encoding": {"color": {"field": "r", "type": "quantitative", "scale": {"domain": [-1, 1], "scheme": "redblue", "reverse": True}}, "tooltip": [{"field": "Variable X"}, {"field": "Variable Y"}, {"field": "r", "type": "quantitative", "format": ".2f"}]}},
+                    {"mark": {"type": "text", "fontSize": 12}, "encoding": {"text": {"field": "r", "type": "quantitative", "format": ".2f"}, "color": {"condition": {"test": "abs(datum.r) > 0.65", "value": "white"}, "value": "black"}}}
+                ]}, use_container_width=True)
         a, b = st.columns(2)
         with a:
             x = st.selectbox("Eje X", NUMERICAS, index=3, format_func=LABELS.get, key="scatter_x")
         with b:
             y = st.selectbox("Eje Y", NUMERICAS, index=2, format_func=LABELS.get, key="scatter_y")
-        mostrar(px.scatter(f, x=x, y=y, color="cultivo", hover_data=["departamento", "anio", "id_muestra"], opacity=.7, labels=LABELS, title="Relación entre variables"), "dispersion")
+        grafica(f, {"type": "circle", "opacity": 0.7, "size": 55}, "Relación entre variables", {"x": campo(x), "y": campo(y), "color": campo("cultivo", "nominal"), "tooltip": [campo("id_muestra", "nominal"), campo("departamento", "nominal"), campo("cultivo", "nominal"), campo("anio", "ordinal"), campo(x), campo(y)]})
         st.caption("Correlación no implica causalidad. La producción se calcula a partir del área y el rendimiento; sus relaciones son parcialmente matemáticas. Las demás asociaciones reflejan los supuestos del generador.")
 
     with calidad:
